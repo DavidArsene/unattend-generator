@@ -127,10 +127,8 @@ public class NoPagingFileSettings : IPagingFileSettings;
 
 static class Paths
 {
-  internal const string PEScript = @"X:\pe.cmd";
-  internal const string DiskpartScript = @"X:\diskpart.txt";
-  internal const string TargetDiskScript = @"X:\target.vbs";
-  internal const string TargetDiskOutput = @"X:\target.out";
+  internal const string SoftwareMount = @"HKLM\mountSoftware";
+  internal const string SystemMount = @"HKLM\mountSystem";
 }
 
 static class DriveLetters
@@ -141,14 +139,8 @@ static class DriveLetters
 }
 
 /// <summary>
-/// A file that is created from within the pe.cmd script.
+/// A file that is created from within the PE PowerShell script.
 /// </summary>
-record class EmbeddedScript(
-  string Path,
-  IEnumerable<string> Lines,
-  bool Escape
-);
-
 class DiskModifier(ModifierContext context) : Modifier(context)
 {
   public override void Process()
@@ -184,15 +176,14 @@ class DiskModifier(ModifierContext context) : Modifier(context)
     List<string> lines = Configuration.PESettings switch
     {
       ScriptPESetttings script => Util.SplitLines(script.Script),
-      GeneratePESettings generate => GetPEScript(Configuration, generate, Generator),
+      GeneratePESettings generate => BuildPeScript(Configuration, generate, Generator),
       DefaultPESettings => [],
       _ => throw new NotSupportedException(),
     };
     var copy = (XmlElement)Document.SelectSingleNodeOrThrow("//s:PEScriptCopy", NamespaceManager);
     if (lines.Count > 0)
     {
-      WritePeScript(lines);
-      copy.InsertTextWithIndentation(lines.JoinLines());
+      WritePeScript(lines, copy);
     }
     else
     {
@@ -201,116 +192,56 @@ class DiskModifier(ModifierContext context) : Modifier(context)
   }
 
   /// <summary>
-  /// Creates the .cmd script that handles the PE stage of Windows Setup instead of setup.exe.
+  /// Creates the PowerShell script that handles the PE stage of Windows Setup instead of setup.exe.
   /// </summary>
-  private void WritePeScript(IEnumerable<string> lines)
+  private void WritePeScript(IEnumerable<string> lines, XmlElement copy)
   {
+    copy.InsertTextWithIndentation(lines.JoinLines());
+
     CommandAppender appender = GetAppender(CommandConfig.WindowsPE);
-    appender.Append([
-      ..CommandBuilder.WriteToFilePE(Paths.PEScript, lines),
-      CommandBuilder.ShellCommand(Paths.PEScript)
-    ]);
+    appender.Append(
+      CommandBuilder.PowerShellCommand(
+        "$xml = [xml]::new(); $xml.Load((Get-ItemProperty 'HKLM:\\System\\Setup').UnattendFile); $sb = [scriptblock]::Create($xml.unattend.Extensions.Build.PEScriptCopy); & $sb;"
+      )
+    );
   }
 
   internal static List<string> GetTargetDiskScript(GeneratedTargetDiskSettings g)
   {
     StringWriter writer = new();
-    writer.WriteLine($"""
-      Function Fail(message)
-        WScript.Echo message
-        WScript.Quit 1
-      End Function
-
-      On Error Resume Next
-      Set wmi = GetObject("winmgmts:\\.\root\cimv2")
-      Set drives = wmi.InstancesOf("Win32_DiskDrive")
-      If Err.Number <> 0 Then
-        Fail "Could not enumerate disks: " & Err.Description
-      End If
-      Set accepted = CreateObject("Scripting.Dictionary")
-
-      For Each drive In drives
-        accept = True
-
-      """
-    );
+    writer.WriteLine("""
+      $acceptedDisks = @(Get-WmiObject -Namespace 'root\cimv2' -Class 'Win32_DiskDrive' | Where-Object {
+        $true
+      """);
     if (g.AssertInterfaceType)
     {
-      writer.WriteLine($"""
-          actual = drive.InterfaceType
-          If actual <> "IDE" And actual <> "SCSI" Then
-            accept = False
-          End If
-
-        """);
+      writer.Write(" -and $_.InterfaceType -in @('IDE', 'SCSI')");
     }
     if (g.AssertMediaType)
     {
-      writer.WriteLine($"""
-          actual = drive.MediaType
-          If actual <> "Fixed hard disk media" Then
-            accept = False
-          End If
-
-        """);
+      writer.Write(" -and $_.MediaType -eq 'Fixed hard disk media'");
     }
     if (g.MinSizeGiB != null)
     {
-      writer.WriteLine($"""
-          actual = CInt(drive.Size / 1024 / 1024 / 1024)
-          expected = {g.MinSizeGiB}
-          If actual < expected Then
-            accept = False
-          End If
-
-        """);
+      writer.Write($" -and $_.Size / 1GB -ge {g.MinSizeGiB}");
     }
     if (g.MaxSizeGiB != null)
     {
-      writer.WriteLine($"""
-          actual = CInt(drive.Size / 1024 / 1024 / 1024)
-          expected = {g.MaxSizeGiB}
-          If actual > expected Then
-            accept = False
-          End If
-
-        """);
+      writer.Write($" -and $_.Size / 1GB -le {g.MaxSizeGiB}");
     }
     if (g.Index != null)
     {
-      writer.WriteLine($"""
-          actual = drive.Index
-          expected = {g.Index}
-          If actual <> expected Then
-            accept = False
-          End If
-
-        """);
+      writer.Write($" -and $_.Index -eq {g.Index}");
     }
     if (g.AssertNoPartitions)
     {
-      writer.WriteLine($"""
-          actual = drive.Partitions
-          If actual > 0 Then
-            accept = False
-          End If
-
-        """);
+      writer.Write(" -and $_.Partitions -eq 0");
     }
     writer.WriteLine("""
-        If accept Then
-          accepted.Add drive.Index, ""
-        End If
-      Next
-
-      If accepted.Count = 0 Then
-        Fail "No disk satisfied the given criteria."
-      ElseIf accepted.Count > 1 Then
-        Fail "Several disks (" & Join(accepted.Keys, ", ") & ") satisfied the given criteria."
-      Else
-        WScript.Echo Join(accepted.Keys)
-        WScript.Quit 0
-      End If
+      })
+      Assert-Condition ($acceptedDisks.Count -gt 0) 'No disk satisfied the given criteria.'
+      Assert-Condition ($acceptedDisks.Count -eq 1) "Several disks ($($acceptedDisks.Index -join ', ')) satisfied the given criteria."
+      $TARGET_DISK = [int]$acceptedDisks[0].Index
       """);
 
     return Util.SplitLines(writer.ToString());
@@ -372,35 +303,23 @@ class DiskModifier(ModifierContext context) : Modifier(context)
     };
   }
 
-  internal static List<string> GetPEScript(Configuration configuration, GeneratePESettings pe, UnattendGenerator generator)
+  internal static List<string> BuildPeScript(Configuration configuration, GeneratePESettings pe, UnattendGenerator generator)
   {
     StringWriter writer = new();
 
     char[] letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".ToCharArray();
     char[] skippedDrives = ['A', 'B'];
 
-    bool Include(EmbeddedScript script)
-    {
-      if (script.Lines.Any())
-      {
-        writer.WriteLine($">{script.Path} (");
-        foreach (string line in EchoProcessor.Process(script.Lines, script.Escape))
-        {
-          writer.WriteLine($"    {line}");
-        }
-        writer.WriteLine(")");
-        writer.WriteLine();
-        return true;
-      }
-      else
-      {
-        return false;
-      }
-    }
-
     writer.WriteLine("""
-      @echo off
-
+      $ErrorActionPreference = 'Inquire'
+      if (Get-Variable PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue) {
+        $PSNativeCommandUseErrorActionPreference = $true
+      }
+      function Assert-Condition([bool] $condition, [string] $message) {
+        if (-not $condition) {
+          throw [System.InvalidOperationException]::new($message)
+        }
+      }
       """);
 
     {
@@ -408,62 +327,65 @@ class DiskModifier(ModifierContext context) : Modifier(context)
       {
         var pair = settings.LocaleAndKeyboard;
         writer.WriteLine($"""
-          call :print "Setting keyboard layout for PE session"
+          Write-Host "Setting keyboard layout for PE session"
           wpeutil.exe SetKeyboardLayout {pair.Locale.LCID}:{pair.Keyboard.Id}
-
           """);
       }
     }
 
-    writer.WriteLine($"""
-      for %%d in ({letters.Except([.. skippedDrives, DriveLetters.System, DriveLetters.Windows, DriveLetters.Recovery]).JoinString(' ')}) do (
-          if exist %%d:\sources\install.wim set "IMAGE_FILE=%%d:\sources\install.wim"
-          if exist %%d:\sources\install.esd set "IMAGE_FILE=%%d:\sources\install.esd"
-          if exist %%d:\sources\install.swm set "IMAGE_FILE=%%d:\sources\install.swm" & set "SWM_PARAM=/SWMFile:%%d:\sources\install*.swm"
-          if exist %%d:\autounattend.xml set "XML_FILE=%%d:\autounattend.xml"
-          if exist %%d:\$OEM$ set "OEM_FOLDER=%%d:\$OEM$"
-          if exist %%d:\$WinPEDriver$ set "PEDRIVERS_FOLDER=%%d:\$WinPEDriver$"
-          if exist %%d:\$WinPEPackage$ set "MSU_FOLDER=%%d:\$WinPEPackage$"
-      """);
+    writer.WriteLine($$"""
+      foreach ($drive in @('{{letters.Except([.. skippedDrives, DriveLetters.System, DriveLetters.Windows, DriveLetters.Recovery]).JoinString("','")}}')) {
+        if (Test-Path "$drive`:\sources\install.wim") { $IMAGE_FILE = "$drive`:\sources\install.wim" }
+        if (Test-Path "$drive`:\sources\install.esd") { $IMAGE_FILE = "$drive`:\sources\install.esd" }
+        if (Test-Path "$drive`:\sources\install.swm") {
+          $IMAGE_FILE = "$drive`:\sources\install.swm"
+          $SWM_PARAM = "/SWMFile:$drive`:\sources\install*.swm"
+        }
+        if (Test-Path "$drive`:\autounattend.xml") { $XML_FILE = "$drive`:\autounattend.xml" }
+        if (Test-Path "$drive`:\`$OEM`$") { $OEM_FOLDER = "$drive`:\`$OEM`$" }
+        if (Test-Path "$drive`:\`$WinPEDriver`$") { $PEDRIVERS_FOLDER = "$drive`:\`$WinPEDriver`$" }
+        if (Test-Path "$drive`:\`$WinPEPackage`$") { $MSU_FOLDER = "$drive`:\`$WinPEPackage`$" }
+    """);
     if (configuration.VirtIoGuestTools)
     {
       writer.WriteLine("""
-        if exist %%d:\virtio-win-guest-tools.exe set "VIRTIO_DRIVE=%%d:"
+        if (Test-Path "$drive`:\virtio-win-guest-tools.exe") { $VIRTIO_DRIVE = "$drive`:" }
         """);
     }
     writer.WriteLine("""
-      )
-      for /f "tokens=3" %%t in ('reg.exe query HKLM\System\Setup /v UnattendFile 2^>nul') do ( if exist %%t set "XML_FILE=%%t" )
-      if not defined IMAGE_FILE call :fail "Could not locate install.wim, install.esd or install.swm."
-      if not defined XML_FILE call :fail "Could not locate autounattend.xml."
-  
-      """);
-
-    writer.WriteLine("""
-      set "OS_VERSION=11"
-      for /f "tokens=3 delims=." %%v in ('ver') do (
-          if %%v LSS 20000 set "OS_VERSION=10"
-      )
+      }
+      Assert-Condition (-not [string]::IsNullOrWhiteSpace($IMAGE_FILE)) 'Could not locate install.wim, install.esd or install.swm.'
+      if (-not $XML_FILE) {
+        $XML_FILE = (Get-ItemProperty 'HKLM:\System\Setup').UnattendFile
+      }
+      Assert-Condition (Test-Path -LiteralPath $XML_FILE) 'Could not locate autounattend.xml.'
 
       """);
 
     writer.WriteLine("""
-      if defined PEDRIVERS_FOLDER (
-          call :print "Loading drivers from %PEDRIVERS_FOLDER%"
-          for /R %PEDRIVERS_FOLDER% %%f IN (*.inf) do drvload.exe "%%f"
-      )
+      $OS_VERSION = if ([Environment]::OSVersion.Version.Build -lt 20000) { '10' } else { '11' }
+
+      """);
+
+    writer.WriteLine("""
+      if ($PEDRIVERS_FOLDER) {
+          Write-Host "Loading drivers from $PEDRIVERS_FOLDER"
+          Get-ChildItem -LiteralPath $PEDRIVERS_FOLDER -Filter '*.inf' -Recurse | ForEach-Object {
+            drvload.exe $_.FullName
+          }
+      }
 
       """);
 
     if (configuration.VirtIoGuestTools)
     {
       writer.WriteLine("""
-        if defined VIRTIO_DRIVE (
-            call :print "Loading VirtIO drivers from %VIRTIO_DRIVE%"
-            drvload.exe "%VIRTIO_DRIVE%\vioscsi\w%OS_VERSION%\%PROCESSOR_ARCHITECTURE%\vioscsi.inf"
-            drvload.exe "%VIRTIO_DRIVE%\viostor\w%OS_VERSION%\%PROCESSOR_ARCHITECTURE%\viostor.inf"
-            drvload.exe "%VIRTIO_DRIVE%\NetKVM\w%OS_VERSION%\%PROCESSOR_ARCHITECTURE%\netkvm.inf"
-        )
+        if ($VIRTIO_DRIVE) {
+            Write-Host "Loading VirtIO drivers from $VIRTIO_DRIVE"
+            drvload.exe "$VIRTIO_DRIVE\vioscsi\w$OS_VERSION\$env:PROCESSOR_ARCHITECTURE\vioscsi.inf"
+            drvload.exe "$VIRTIO_DRIVE\viostor\w$OS_VERSION\$env:PROCESSOR_ARCHITECTURE\viostor.inf"
+            drvload.exe "$VIRTIO_DRIVE\NetKVM\w$OS_VERSION\$env:PROCESSOR_ARCHITECTURE\netkvm.inf"
+        }
 
         """);
     }
@@ -471,13 +393,11 @@ class DiskModifier(ModifierContext context) : Modifier(context)
     {
       void RunTargetDiskScript(IEnumerable<string> lines)
       {
-        Include(new EmbeddedScript(Paths.TargetDiskScript, lines, Escape: true));
-        writer.WriteLine($"""
-          call :print "Determining target disk"
-          (cscript.exe //E:vbscript "{Paths.TargetDiskScript}" //Nologo >{Paths.TargetDiskOutput}) || (type {Paths.TargetDiskOutput} & call :fail "Could not determine target disk. Windows Setup will halt to avoid potential data loss.")
-          for /f %%t in ({Paths.TargetDiskOutput}) do set "TARGET_DISK=%%t"
-
-          """);
+        writer.WriteLine("Write-Host 'Determining target disk'");
+        foreach (string line in lines)
+        {
+          writer.WriteLine(line);
+        }
       }
 
       if (pe.PartitionSettings is UnattendedPartitionSettings ups)
@@ -486,11 +406,8 @@ class DiskModifier(ModifierContext context) : Modifier(context)
         {
           case InteractiveTargetDiskSettings:
             writer.WriteLine("""
-              echo list disk | diskpart.exe
-              echo:
-              :choice
-              set /p "CHOICE=Enter index of the disk you want to install Windows to: " || goto :choice
-              set "TARGET_DISK=%CHOICE%"
+              @('list disk') | diskpart.exe
+              do { $TARGET_DISK = Read-Host 'Enter index of the disk you want to install Windows to' } while ($TARGET_DISK -notmatch '^\d+$')
 
               """);
             break;
@@ -527,75 +444,76 @@ class DiskModifier(ModifierContext context) : Modifier(context)
         CheckDriveLetterAssignment(DriveLetters.System, "system");
       }
 
-      void IncludeDiskpartScript(EmbeddedScript script)
+      void CheckDiskpartScript(IEnumerable<string> lines)
       {
-        CheckDriveLetterAssignments(script.Lines);
-        Include(script);
+        CheckDriveLetterAssignments(lines);
       }
 
-      void Execute(string path, string message)
+      void Execute(IEnumerable<string> lines, string message)
       {
         writer.WriteLine($"""
-          call :print "{message}"
+          Write-Host "{message}"
           """);
         if (pe.PauseBeforeFormatting)
         {
-          writer.WriteLine("pause");
+          writer.WriteLine("Read-Host 'Press Enter to continue'");
         }
-        writer.WriteLine($"""
-          diskpart.exe /s {path} || call :fail "diskpart.exe encountered an error."
-      
+        writer.WriteLine("@(");
+        foreach (string line in lines)
+        {
+          writer.WriteLine($"  '{line.Trim().Replace("'", "''")}'");
+        }
+        writer.WriteLine("""
+          ) | diskpart.exe
+
           """);
       }
 
       writer.WriteLine("""
         wpeutil.exe UpdateBootInfo
-        for /f "tokens=3" %%t in ('reg.exe query HKLM\System\CurrentControlSet\Control /v PEFirmwareType') do (
-            if %%t == 0x1 (
-                set "LAYOUT=MBR"
-                set "FIRMWARE=BIOS"
-            ) else if %%t == 0x2 (
-                set "LAYOUT=GPT"
-                set "FIRMWARE=UEFI"
-            ) else (
-                call :fail "Unexpected PEFirmwareType value %%t."
-            )
-        )
-        call :print "The computer is booted in %FIRMWARE% mode, hence the target disk must be configured with the %LAYOUT% partition layout"
+        $firmwareType = (Get-ItemPropertyValue 'HKLM:\System\CurrentControlSet\Control' 'PEFirmwareType')
+        if ($firmwareType -eq 1) { $LAYOUT = 'MBR'; $FIRMWARE = 'BIOS' }
+        elseif ($firmwareType -eq 2) { $LAYOUT = 'GPT'; $FIRMWARE = 'UEFI' }
+        else { throw [System.InvalidOperationException]::new("Unexpected PEFirmwareType value $firmwareType.") }
+        Write-Host "The computer is booted in $FIRMWARE mode, hence the target disk must be configured with the $LAYOUT partition layout"
         """);
 
       switch (pe.PartitionSettings)
       {
         case CustomPartitionSettings settings:
           {
-            IncludeDiskpartScript(new EmbeddedScript(Paths.DiskpartScript, Util.SplitLines(settings.Script), Escape: true));
-            Execute(Paths.DiskpartScript, "diskpart will now execute your script");
+            List<string> lines = Util.SplitLines(settings.Script);
+            CheckDiskpartScript(lines);
+            Execute(lines, "diskpart will now execute your script");
             break;
           }
 
         case UnattendedPartitionSettings settings:
-          string message = "diskpart will now wipe, partition and format disk %TARGET_DISK%";
+          string message = "diskpart will now wipe, partition and format disk $TARGET_DISK";
           if (settings.PartitionLayout == PartitionLayout.Automatic)
           {
             foreach (PartitionLayout layout in new PartitionLayout[] { PartitionLayout.GPT, PartitionLayout.MBR })
             {
-              IncludeDiskpartScript(new EmbeddedScript($@"X:\{layout}.txt", GetDiskpartScript(settings with { PartitionLayout = layout }), Escape: false));
+              List<string> lines = GetDiskpartScript(settings with { PartitionLayout = layout });
+              CheckDiskpartScript(lines);
+              writer.WriteLine($"if ($LAYOUT -eq '{layout}') {{");
+              Execute(lines, message);
+              writer.WriteLine("}");
             }
-            Execute(@"X:\%LAYOUT%.txt", message);
           }
           else
           {
-            IncludeDiskpartScript(new EmbeddedScript(Paths.DiskpartScript, GetDiskpartScript(settings), Escape: false));
-            Execute(Paths.DiskpartScript, message);
+            List<string> lines = GetDiskpartScript(settings);
+            CheckDiskpartScript(lines);
+            Execute(lines, message);
           }
           break;
 
         case InteractivePartitionSettings settings:
           {
             writer.WriteLine($"""
-              call :print ^"Press Shift+F10 to open a new console window, then use diskpart to partition and format the disk manually. Make sure to assign the drive letters {DriveLetters.Windows} and {DriveLetters.System} ^
-              to the Windows and system partitions, respectively. When finished, continue with Windows Setup in this window.^"
-              pause
+              Write-Host "Press Shift+F10 to open a new console window, then use diskpart to partition and format the disk manually. Make sure to assign the drive letters {DriveLetters.Windows} and {DriveLetters.System} to the Windows and system partitions, respectively. When finished, continue with Windows Setup in this window."
+              Read-Host 'Press Enter to continue'
               """);
             break;
           }
@@ -609,29 +527,27 @@ class DiskModifier(ModifierContext context) : Modifier(context)
     {
       case IndexInstallFromSettings indexSettings:
         writer.WriteLine($"""
-          set "IMG_PARAM=/Index:{indexSettings.Index}"
+          $IMG_PARAM = @('/Index:{indexSettings.Index}')
           """);
         break;
 
       case NameInstallFromSettings nameSettings:
         writer.WriteLine($"""
-          set "IMG_PARAM=/Name:"{nameSettings.Name}""
+          $IMG_PARAM = @('/Name:{nameSettings.Name}')
           """);
         break;
 
       case InteractiveInstallFromSettings:
         writer.WriteLine("""
-          dism.exe /Get-WimInfo /WimFile:"%IMAGE_FILE%"
-          echo:
-          :choice
-          set /p "CHOICE=Enter index of the image you want to install: " || goto :choice
-          set "IMG_PARAM=/Index:%CHOICE%"
+          & dism.exe /Get-WimInfo /WimFile:$IMAGE_FILE
+          do { $CHOICE = Read-Host 'Enter index of the image you want to install' } while ($CHOICE -notmatch '^\d+$')
+          $IMG_PARAM = "/Index:$CHOICE"
           """);
         break;
 
       case EditionInstallFromSettings editionSettings:
         writer.WriteLine($"""
-          set "IMG_PARAM=/Name:"Windows %OS_VERSION% {editionSettings.Edition.DisplayName}""
+          $IMG_PARAM = @('/Name:Windows {editionSettings.Edition.DisplayName}')
           """);
         break;
       default:
@@ -639,22 +555,26 @@ class DiskModifier(ModifierContext context) : Modifier(context)
     }
 
     writer.WriteLine($$"""
-      call :print "Applying Windows image to target disk"
-      dism.exe /Apply-Image /ImageFile:%IMAGE_FILE% %SWM_PARAM% %IMG_PARAM% /ApplyDir:{{DriveLetters.Windows}}:\{{(pe.CompactOs ? " /Compact" : "")}}{{(pe.SkipIntegrityCheck ? "" : " /CheckIntegrity /Verify")}} || call :fail "dism.exe encountered an error."
+      Write-Host "Applying Windows image to target disk"
+      $imageArguments = @('/Apply-Image', "/ImageFile:$IMAGE_FILE")
+      if ($SWM_PARAM) { $imageArguments += $SWM_PARAM }
+      $imageArguments += $IMG_PARAM
+      $imageArguments += '/ApplyDir:{{DriveLetters.Windows}}:\'
+      {{(pe.CompactOs ? "$imageArguments += '/Compact'" : "")}}
+      {{(pe.SkipIntegrityCheck ? "" : "$imageArguments += @('/CheckIntegrity', '/Verify')")}}
+      & dism.exe @imageArguments
 
-      call :print "Making system partition bootable"
-      bcdboot.exe {{DriveLetters.Windows}}:\Windows /s {{DriveLetters.System}}: || call :fail "bcdboot.exe encountered an error."
-      if %LAYOUT% == GPT (
-          bcdedit.exe /set {fwbootmgr} bootsequence {bootmgr} || call :fail "bcdedit.exe encountered an error."
-      )
+      Write-Host "Making system partition bootable"
+      bcdboot.exe '{{DriveLetters.Windows}}:\Windows' /s '{{DriveLetters.System}}:'
+      if ($LAYOUT -eq 'GPT') {
+          bcdedit.exe /set '{fwbootmgr}' bootsequence '{bootmgr}'
+      }
 
-      """);
-
-    writer.WriteLine($"""
-      if defined MSU_FOLDER (
-          call :print "Adding packages from %MSU_FOLDER% to new installation"
-          dism.exe /Add-Package /Image:{DriveLetters.Windows}:\ /PackagePath:%MSU_FOLDER% /ScratchDir:{DriveLetters.Windows}:\Windows\Temp || call :fail "dism.exe encountered an error."
-      )
+      if ($MSU_FOLDER) {
+          Write-Host "Adding packages from $MSU_FOLDER to new installation"
+//          dism.exe /Add-Package /Image:{DriveLetters.Windows}:\ /PackagePath:$MSU_FOLDER /ScratchDir:{DriveLetters.Windows}:\Windows\Temp || call :fail "dism.exe encountered an error."
+          Add-WindowsPackage -Path '{{DriveLetters.Windows}}:\' -PackagePath $MSU_FOLDER -ScratchDir '{{DriveLetters.Windows}}:\Windows\Temp' -ErrorAction Stop
+      }
 
       """);
 
@@ -662,9 +582,9 @@ class DiskModifier(ModifierContext context) : Modifier(context)
       void DeleteWinRE()
       {
         writer.WriteLine($"""
-        call :print "Deleting winre.wim file to avoid creation of recovery partition"
-        del {DriveLetters.Windows}:\Windows\System32\Recovery\winre.wim
-        
+        Write-Host "Deleting winre.wim file to avoid creation of recovery partition"
+        Remove-Item -LiteralPath '{DriveLetters.Windows}:\Windows\System32\Recovery\winre.wim' -Force -ErrorAction SilentlyContinue
+
         """);
       }
 
@@ -698,29 +618,29 @@ class DiskModifier(ModifierContext context) : Modifier(context)
     }
 
     writer.WriteLine($"""
-      call :print "Copying answer file to target disk"
-      mkdir {DriveLetters.Windows}:\Windows\Panther
-      copy %XML_FILE% {DriveLetters.Windows}:\Windows\Panther\unattend.xml
-    
+      Write-Host "Copying answer file to target disk"
+      New-Item -ItemType Directory -Path '{DriveLetters.Windows}:\Windows\Panther' -Force | Out-Null
+      Copy-Item -LiteralPath $XML_FILE -Destination '{DriveLetters.Windows}:\Windows\Panther\unattend.xml' -Force
+
       """);
 
-    writer.WriteLine($"""
-      if defined PEDRIVERS_FOLDER (
-          call :print "Adding drivers from %PEDRIVERS_FOLDER% to new installation"
-          dism.exe /Add-Driver /Image:{DriveLetters.Windows}:\ /Driver:"%PEDRIVERS_FOLDER%" /Recurse
-      )
+    writer.WriteLine($$"""
+      if ($PEDRIVERS_FOLDER) {
+          Write-Host "Adding drivers from $PEDRIVERS_FOLDER to new installation"
+          dism.exe /Add-Driver '/Image:{{DriveLetters.Windows}}:\' "/Driver:$PEDRIVERS_FOLDER" /Recurse
+      }
 
       """);
 
     if (configuration.VirtIoGuestTools)
     {
-      writer.WriteLine($"""
-        if defined VIRTIO_DRIVE (
-            call :print "Adding VirtIO drivers from %VIRTIO_DRIVE% to new installation"
-            dism.exe /Add-Driver /Image:{DriveLetters.Windows}:\ /Driver:"%VIRTIO_DRIVE%\vioscsi\w%OS_VERSION%\%PROCESSOR_ARCHITECTURE%\vioscsi.inf"
-            dism.exe /Add-Driver /Image:{DriveLetters.Windows}:\ /Driver:"%VIRTIO_DRIVE%\viostor\w%OS_VERSION%\%PROCESSOR_ARCHITECTURE%\viostor.inf"
-            dism.exe /Add-Driver /Image:{DriveLetters.Windows}:\ /Driver:"%VIRTIO_DRIVE%\NetKVM\w%OS_VERSION%\%PROCESSOR_ARCHITECTURE%\netkvm.inf"
-        )
+      writer.WriteLine($$"""
+        if ($VIRTIO_DRIVE) {
+            Write-Host "Adding VirtIO drivers from $VIRTIO_DRIVE to new installation"
+            dism.exe /Add-Driver '/Image:{{DriveLetters.Windows}}:\' "/Driver:$VIRTIO_DRIVE\vioscsi\w$OS_VERSION\$env:PROCESSOR_ARCHITECTURE\vioscsi.inf"
+            dism.exe /Add-Driver '/Image:{{DriveLetters.Windows}}:\' "/Driver:$VIRTIO_DRIVE\viostor\w$OS_VERSION\$env:PROCESSOR_ARCHITECTURE\viostor.inf"
+            dism.exe /Add-Driver '/Image:{{DriveLetters.Windows}}:\' "/Driver:$VIRTIO_DRIVE\NetKVM\w$OS_VERSION\$env:PROCESSOR_ARCHITECTURE\netkvm.inf"
+        }
 
         """);
     }
@@ -728,23 +648,27 @@ class DiskModifier(ModifierContext context) : Modifier(context)
     {
       if (configuration.TimeZoneSettings is ExplicitTimeZoneSettings settings)
       {
-        writer.WriteLine($"""
-          call :print "Setting time zone"
-          dism.exe /Image:{DriveLetters.Windows}:\ /Set-TimeZone:"{settings.TimeZone.Id}"
+        writer.WriteLine($$"""
+          Write-Host "Setting time zone"
+          dism.exe '/Image:{{DriveLetters.Windows}}:\' '/Set-TimeZone:{{settings.TimeZone.Id}}'
 
           """);
       }
     }
 
+    writer.WriteLine($"""
+      reg.exe LOAD {Paths.SystemMount} {DriveLetters.Windows}:\Windows\System32\config\SYSTEM
+      reg.exe LOAD {Paths.SoftwareMount} {DriveLetters.Windows}:\Windows\System32\config\SOFTWARE
+
+      """);
+
     if (pe.Disable8Dot3Names)
     {
       writer.WriteLine($"""
-        call :print "Disabling 8.3 file names"
+        Write-Host "Disabling 8.3 file names"
         fsutil.exe 8dot3name set {DriveLetters.Windows}: 1
         fsutil.exe 8dot3name strip /s /f {DriveLetters.Windows}:\
-        reg.exe LOAD HKLM\mount {DriveLetters.Windows}:\Windows\System32\config\SYSTEM
-        reg.exe ADD HKLM\mount\ControlSet001\Control\FileSystem /v NtfsDisable8dot3NameCreation /t REG_DWORD /d 1 /f
-        reg.exe UNLOAD HKLM\mount
+        reg.exe ADD HKLM\mountSystem\ControlSet001\Control\FileSystem /v NtfsDisable8dot3NameCreation /t REG_DWORD /d 1 /f
 
         """);
     }
@@ -752,10 +676,8 @@ class DiskModifier(ModifierContext context) : Modifier(context)
     if (pe.DisableDefender)
     {
       writer.WriteLine($"""
-        call :print "Disabling Windows Defender"
-        reg.exe LOAD HKLM\mount {DriveLetters.Windows}:\Windows\System32\config\SYSTEM
-        for %%s in (Sense WdBoot WdFilter WdNisDrv WdNisSvc WinDefend) do reg.exe ADD HKLM\mount\ControlSet001\Services\%%s /v Start /t REG_DWORD /d 4 /f
-        reg.exe UNLOAD HKLM\mount
+        Write-Host "Disabling Windows Defender"
+        for %%s in (Sense WdBoot WdFilter WdNisDrv WdNisSvc WinDefend) do reg.exe ADD HKLM\mountSystem\ControlSet001\Services\%%s /v Start /t REG_DWORD /d 4 /f
 
         """);
     }
@@ -763,10 +685,8 @@ class DiskModifier(ModifierContext context) : Modifier(context)
     if (configuration.DisableWpbt)
     {
       writer.WriteLine($"""
-        call :print "Disabling WPBT"
-        reg.exe LOAD HKLM\mount {DriveLetters.Windows}:\Windows\System32\config\SYSTEM
-        reg.exe add "HKLM\mount\ControlSet001\Control\Session Manager" /v DisableWpbtExecution /t REG_DWORD /d 1 /f
-        reg.exe UNLOAD HKLM\mount
+        Write-Host "Disabling WPBT"
+        reg.exe add "HKLM\mountSystem\ControlSet001\Control\Session Manager" /v DisableWpbtExecution /t REG_DWORD /d 1 /f
 
         """);
     }
@@ -774,10 +694,8 @@ class DiskModifier(ModifierContext context) : Modifier(context)
       void ConfigurePagingFile(string data)
       {
         writer.WriteLine($"""
-          call :print "Configuring paging file"
-          reg.exe LOAD HKLM\mount {DriveLetters.Windows}:\Windows\System32\config\SYSTEM
-          reg.exe add "HKLM\mount\ControlSet001\Control\Session Manager\Memory Management" /v PagingFiles /t REG_MULTI_SZ /f {data}
-          reg.exe UNLOAD HKLM\mount
+          Write-Host "Configuring paging file"
+          reg.exe add "HKLM\mountSystem\ControlSet001\Control\Session Manager\Memory Management" /v PagingFiles /t REG_MULTI_SZ /f {data}
 
           """);
       }
@@ -790,7 +708,7 @@ class DiskModifier(ModifierContext context) : Modifier(context)
           ConfigurePagingFile("");
           break;
         case CustomPagingFileSettings pfs:
-          ConfigurePagingFile(@$"/d ""C:\pagefile.sys {pfs.InitialSizeMiB} {pfs.MaxSizeMiB}""");
+          ConfigurePagingFile($@"C:\pagefile.sys {pfs.InitialSizeMiB} {pfs.MaxSizeMiB}");
           break;
       }
     }
@@ -799,53 +717,43 @@ class DiskModifier(ModifierContext context) : Modifier(context)
       {
         GeoLocation location = settings.GeoLocation;
         writer.WriteLine($"""
-          call :print "Setting device setup region to {location.DisplayName} (GeoID {location.Id})"
-          reg.exe LOAD HKLM\mount {DriveLetters.Windows}:\Windows\System32\config\SOFTWARE
-          reg.exe ADD "HKLM\mount\Microsoft\Windows\CurrentVersion\Control Panel\DeviceRegion" /v DeviceRegion /t REG_DWORD /d {location.Id} /f
-          reg.exe UNLOAD HKLM\mount
+          Write-Host "Setting device setup region to {location.DisplayName} (GeoID {location.Id})"
+          reg.exe ADD "HKLM\mountSoftware\Microsoft\Windows\CurrentVersion\Control Panel\DeviceRegion" /v DeviceRegion /t REG_DWORD /d {location.Id} /f
 
           """);
       }
     }
 
     {
-      writer.WriteLine($"""
-        set "ROBOCOPY_ARGS=/E /XX /COPY:DAT /DCOPY:DAT /R:0"
-        if defined OEM_FOLDER (
-            call :print "Copying contents of %OEM_FOLDER%"
-            if exist "%OEM_FOLDER%\$$" robocopy.exe "%OEM_FOLDER%\$$" {DriveLetters.Windows}:\Windows %ROBOCOPY_ARGS%
-            if exist "%OEM_FOLDER%\$1" robocopy.exe "%OEM_FOLDER%\$1" {DriveLetters.Windows}:\ %ROBOCOPY_ARGS%
-            for %%d in ({letters.Except(skippedDrives).JoinString(' ')}) do (
-                if exist "%OEM_FOLDER%\%%d" robocopy.exe "%OEM_FOLDER%\%%d" %%d:\ %ROBOCOPY_ARGS%
-            )
-        )
+      writer.WriteLine($$"""
+        $ROBOCOPY_ARGS = @('/E', '/XX', '/COPY:DAT', '/DCOPY:DAT', '/R:0')
+        if ($OEM_FOLDER) {
+            Write-Host "Copying contents of $OEM_FOLDER"
+            if (Test-Path -LiteralPath "$OEM_FOLDER\`$`$") {
+              robocopy.exe "$OEM_FOLDER\`$`$" '{{DriveLetters.Windows}}:\Windows' $ROBOCOPY_ARGS
+            }
+            if (Test-Path -LiteralPath "$OEM_FOLDER\`$1") {
+              robocopy.exe "$OEM_FOLDER\`$1" '{{DriveLetters.Windows}}:\' $ROBOCOPY_ARGS
+            }
+            foreach ($drive in @('{{letters.Except(skippedDrives).JoinString("','")}}')) {
+              if (Test-Path -LiteralPath "$OEM_FOLDER\$drive") {
+                robocopy.exe "$OEM_FOLDER\$drive" "$drive`:\" $ROBOCOPY_ARGS
+              }
+            }
+        }
 
         """);
     }
 
-    writer.WriteLine("""
-      call :print "Computer will now reboot"
-      """);
     if (pe.PauseBeforeReboot)
     {
-      writer.WriteLine("pause");
+      writer.WriteLine("Read-Host 'Press Enter to continue'");
     }
     writer.WriteLine("""
+      reg.exe UNLOAD {{Paths.SystemMount}}
+      reg.exe UNLOAD {{Paths.SoftwareMount}}
+
       wpeutil.exe reboot
-      goto :eof
-
-      :fail
-      echo:
-      echo:Fatal error: %~1
-      echo:
-      pause
-      exit 1
-
-      :print
-      echo:
-      echo:*** %~1 ***
-      echo:
-      goto :eof
       """);
 
     return Util.SplitLines(writer.ToString());

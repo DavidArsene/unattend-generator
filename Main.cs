@@ -908,7 +908,7 @@ public static class Constants
         ),
       };
 
-      return DiskModifier.GetPEScript(conf, pe, generator).JoinLines();
+      return DiskModifier.BuildPeScript(conf, pe, generator).JoinLines();
     }
   }
 }
